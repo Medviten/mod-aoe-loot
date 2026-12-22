@@ -47,7 +47,13 @@ enum AoeLootString
     AOE_LOOT_ALREADY_ENABLED = 5,  // Already enabled message
     AOE_LOOT_ENABLED = 6,          // Enabled confirmation
     AOE_LOOT_ALREADY_DISABLED = 7, // Already disabled message
-    AOE_LOOT_DISABLED = 8          // Disabled confirmation
+    AOE_LOOT_DISABLED = 8,         // Disabled confirmation
+    AOE_LOOT_STATUS_ON = 9,        // .aoeloot status: on
+    AOE_LOOT_STATUS_OFF = 10,      // .aoeloot status: off
+    AOE_LOOT_NOT_AVAILABLE = 11,   // AOELoot.Enable = 0
+    LOOT_MAIL_ON = 12,             // .lootmail on / status
+    LOOT_MAIL_OFF = 13,            // .lootmail off / status
+    LOOT_MAIL_NOT_AVAILABLE = 14   // AOELoot.MailEnable = 0
 };
 
 class AOELootPlayer : public PlayerScript
@@ -130,14 +136,14 @@ public:
 
     static bool HandleAoeLootOnCommand(ChatHandler* handler, Optional<std::string> args);
     static bool HandleAoeLootOffCommand(ChatHandler* handler, Optional<std::string> args);
+    static bool HandleAoeLootStatusCommand(ChatHandler* handler);
+    static bool HandleLootMailOnCommand(ChatHandler* handler);
+    static bool HandleLootMailOffCommand(ChatHandler* handler);
+    static bool HandleLootMailStatusCommand(ChatHandler* handler);
 
-    // Getters and setters for player AOE loot settings
-    static bool getPlayerAoeLootEnabled(uint64 guid);
-    static void setPlayerAoeLootEnabled(uint64 guid, bool mode);
-    static bool hasPlayerAoeLootEnabled(uint64 guid);
-
-private:
-    static std::map<uint64, bool> playerAoeLootEnabled;
+    // Per-character choices, saved as player settings (EnablePlayerSettings = 1)
+    static bool IsAoeLootOn(Player* player);
+    static bool IsLootMailOn(Player* player);
 };
 
 void AddSC_AoeLoot()

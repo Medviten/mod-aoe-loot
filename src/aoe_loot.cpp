@@ -16,48 +16,61 @@
  */
 
 #include "aoe_loot.h"
+#include "Corpse.h"
 #include "DatabaseEnv.h"
+#include "GameObject.h"
 #include "Item.h"
+#include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "World.h"
 #include <algorithm>
 #include <limits>
 
-std::map<uint64, bool> AoeLootCommandScript::playerAoeLootEnabled;
-
 namespace
 {
+    // Player settings source; index 0 = AoE loot turned off, 1 = loot mail turned on
+    std::string const SETTING_SOURCE = "mod-aoe-loot";
+    constexpr uint32 SETTING_AOE_LOOT_OFF = 0;
+    constexpr uint32 SETTING_LOOT_MAIL_ON = 1;
+
     constexpr uint32 AOE_LOOT_STACK_LIMIT = 200;
 
     bool MailEnabled = false;
 
-    // Loot window opened by the module, kept on the player.
-    struct AoeLootWindow : public DataMap::Base
+    // The loot window's source, with the checks of
+    // WorldSession::HandleAutostoreLootItemOpcode. Item loot (disenchanting,
+    // milling, containers) is left out: the core already mails it.
+    Loot* FindOpenLoot(Player* player, ObjectGuid lootGuid)
     {
-        ObjectGuid CreatureGuid;
-    };
+        if (!lootGuid || lootGuid.IsItem())
+            return nullptr;
 
-    std::string const AOE_LOOT_WINDOW_KEY = "mod-aoe-loot.window";
+        if (lootGuid.IsGameObject())
+        {
+            GameObject* go = player->GetMap()->GetGameObject(lootGuid);
+            if (!go ||
+                (go->GetOwnerGUID() != player->GetGUID() &&
+                    go->GetGoType() != GAMEOBJECT_TYPE_FISHINGHOLE &&
+                    !go->IsWithinDistInMap(player)))
+                return nullptr;
 
-    void TrackAoeLootWindow(Player* player, ObjectGuid creatureGuid)
-    {
-        player->CustomData.GetDefault<AoeLootWindow>(
-            AOE_LOOT_WINDOW_KEY)->CreatureGuid = creatureGuid;
-    }
+            return &go->loot;
+        }
 
-    void ForgetAoeLootWindow(Player* player)
-    {
-        player->CustomData.Erase(AOE_LOOT_WINDOW_KEY);
-    }
+        if (lootGuid.IsCorpse())
+        {
+            Corpse* bones = ObjectAccessor::GetCorpse(*player, lootGuid);
+            return bones ? &bones->loot : nullptr;
+        }
 
-    bool IsAoeLootWindow(Player const* player, ObjectGuid lootGuid)
-    {
-        if (!lootGuid)
-            return false;
+        Creature* creature = player->GetMap()->GetCreature(lootGuid);
+        if (!creature ||
+            creature->IsAlive() != (player->IsClass(CLASS_ROGUE, CLASS_CONTEXT_ABILITY) &&
+                creature->loot.loot_type == LOOT_PICKPOCKETING) ||
+            !creature->IsWithinDistInMap(player, INTERACTION_DISTANCE))
+            return nullptr;
 
-        AoeLootWindow const* window =
-            player->CustomData.Get<AoeLootWindow>(AOE_LOOT_WINDOW_KEY);
-        return window && window->CreatureGuid == lootGuid;
+        return &creature->loot;
     }
 
     // Same "no maximum" test as Player::CanTakeMoreSimilarItems.
@@ -450,10 +463,9 @@ void AOELootWorld::OnAfterConfigLoad(bool /*reload*/)
 
 bool AOELootServer::CanPacketReceive(WorldSession* session, WorldPacket const& packet)
 {
-    // Only handle loot open, loot release and item pickup packets
+    // Only handle loot open and item pickup packets
     uint16 opcode = packet.GetOpcode();
     if (opcode != CMSG_LOOT &&
-        opcode != CMSG_LOOT_RELEASE &&
         opcode != CMSG_AUTOSTORE_LOOT_ITEM)
         return true;
 
@@ -465,26 +477,15 @@ bool AOELootServer::CanPacketReceive(WorldSession* session, WorldPacket const& p
     if (!player)
         return true;
 
-    if (opcode == CMSG_LOOT_RELEASE)
-    {
-        ForgetAoeLootWindow(player);
-        return true;
-    }
-
     if (opcode == CMSG_AUTOSTORE_LOOT_ITEM)
         return HandleAutostoreLootItem(player, packet);
-
-    // A new loot window replaces the tracked one
-    ForgetAoeLootWindow(player);
 
     // Check if module is enabled
     if (!sConfigMgr->GetOption<bool>("AOELoot.Enable", true))
         return true;
 
     // Check if player has AOE loot disabled via command
-    uint64 playerGuid = player->GetGUID().GetRawValue();
-    if (AoeLootCommandScript::hasPlayerAoeLootEnabled(playerGuid) &&
-        !AoeLootCommandScript::getPlayerAoeLootEnabled(playerGuid))
+    if (!AoeLootCommandScript::IsAoeLootOn(player))
         return true;
 
     // Check group settings
@@ -540,7 +541,6 @@ bool AOELootServer::CanPacketReceive(WorldSession* session, WorldPacket const& p
     if (nearbyCorpses.empty())
     {
         player->SendLoot(targetGuid, LOOT_CORPSE);
-        TrackAoeLootWindow(player, targetGuid);
         return false;
     }
 
@@ -854,7 +854,6 @@ bool AOELootServer::CanPacketReceive(WorldSession* session, WorldPacket const& p
 
     // Send merged loot window
     player->SendLoot(targetGuid, LOOT_CORPSE);
-    TrackAoeLootWindow(player, targetGuid);
 
     return false;
 }
@@ -863,7 +862,7 @@ bool AOELootServer::HandleAutostoreLootItem(
     Player* player,
     WorldPacket const& packet)
 {
-    if (!MailEnabled)
+    if (!MailEnabled || !AoeLootCommandScript::IsLootMailOn(player))
         return true;
 
     if (packet.size() < 1)
@@ -873,24 +872,15 @@ bool AOELootServer::HandleAutostoreLootItem(
     uint8 lootSlot = 0;
     packetCopy >> lootSlot;
 
-    // Only windows the module opened itself
-    ObjectGuid lootGuid = player->GetLootGUID();
-    if (!IsAoeLootWindow(player, lootGuid))
-        return true;
-
     // Every check below is at least as strict as the core pickup path,
     // so any failure leaves the packet to the core handler.
     if (player->HasPlayerFlag(PLAYER_FLAGS_NO_PLAY_TIME))
         return true;
 
-    Creature* creature = player->GetMap()->GetCreature(lootGuid);
-    if (!creature ||
-        creature->IsAlive() ||
-        !creature->IsWithinDistInMap(player, INTERACTION_DISTANCE) ||
-        creature->loot.loot_type != LOOT_CORPSE)
+    // Any loot window: corpses, AoE windows, chests, herbs, ore, fishing
+    Loot* loot = FindOpenLoot(player, player->GetLootGUID());
+    if (!loot)
         return true;
-
-    Loot* loot = &creature->loot;
     QuestItem* qitem = nullptr;
     QuestItem* ffaitem = nullptr;
     QuestItem* conditem = nullptr;
@@ -967,6 +957,7 @@ bool AOELootServer::HandleAutostoreLootItem(
 
     --loot->unlootedCount;
 
+    player->UpdateLootAchievements(item, loot);
     SendMailItems(player, *item, mailItems);
 
     ChatHandler(player->GetSession()).PSendModuleSysMessage(
@@ -980,33 +971,34 @@ ChatCommandTable AoeLootCommandScript::GetCommands() const
     static ChatCommandTable aoeLootSubCommandTable =
     {
         { "on", HandleAoeLootOnCommand, SEC_PLAYER, Console::No },
-        { "off", HandleAoeLootOffCommand, SEC_PLAYER, Console::No }
+        { "off", HandleAoeLootOffCommand, SEC_PLAYER, Console::No },
+        { "status", HandleAoeLootStatusCommand, SEC_PLAYER, Console::No }
+    };
+
+    static ChatCommandTable lootMailSubCommandTable =
+    {
+        { "on", HandleLootMailOnCommand, SEC_PLAYER, Console::No },
+        { "off", HandleLootMailOffCommand, SEC_PLAYER, Console::No },
+        { "status", HandleLootMailStatusCommand, SEC_PLAYER, Console::No }
     };
 
     static ChatCommandTable aoeLootCommandTable =
     {
-        { "aoeloot", aoeLootSubCommandTable }
+        { "aoeloot", aoeLootSubCommandTable },
+        { "lootmail", lootMailSubCommandTable }
     };
 
     return aoeLootCommandTable;
 }
 
-bool AoeLootCommandScript::hasPlayerAoeLootEnabled(uint64 guid)
+bool AoeLootCommandScript::IsAoeLootOn(Player* player)
 {
-    return playerAoeLootEnabled.count(guid) > 0;
+    return !player->GetPlayerSetting(SETTING_SOURCE, SETTING_AOE_LOOT_OFF).IsEnabled();
 }
 
-bool AoeLootCommandScript::getPlayerAoeLootEnabled(uint64 guid)
+bool AoeLootCommandScript::IsLootMailOn(Player* player)
 {
-    auto it = playerAoeLootEnabled.find(guid);
-    if (it != playerAoeLootEnabled.end())
-        return it->second;
-    return false;
-}
-
-void AoeLootCommandScript::setPlayerAoeLootEnabled(uint64 guid, bool mode)
-{
-    playerAoeLootEnabled[guid] = mode;
+    return player->GetPlayerSetting(SETTING_SOURCE, SETTING_LOOT_MAIL_ON).IsEnabled();
 }
 
 bool AoeLootCommandScript::HandleAoeLootOnCommand(ChatHandler* handler, Optional<std::string> /*args*/)
@@ -1015,16 +1007,13 @@ bool AoeLootCommandScript::HandleAoeLootOnCommand(ChatHandler* handler, Optional
     if (!player)
         return true;
 
-    uint64 playerGuid = player->GetGUID().GetRawValue();
-
-    if (AoeLootCommandScript::hasPlayerAoeLootEnabled(playerGuid) &&
-        AoeLootCommandScript::getPlayerAoeLootEnabled(playerGuid))
+    if (IsAoeLootOn(player))
     {
         handler->PSendModuleSysMessage(MODULE_STRING, AOE_LOOT_ALREADY_ENABLED);
         return true;
     }
 
-    AoeLootCommandScript::setPlayerAoeLootEnabled(playerGuid, true);
+    player->UpdatePlayerSetting(SETTING_SOURCE, SETTING_AOE_LOOT_OFF, 0);
     handler->PSendModuleSysMessage(MODULE_STRING, AOE_LOOT_ENABLED);
     return true;
 }
@@ -1035,16 +1024,63 @@ bool AoeLootCommandScript::HandleAoeLootOffCommand(ChatHandler* handler, Optiona
     if (!player)
         return true;
 
-    uint64 playerGuid = player->GetGUID().GetRawValue();
-
-    if (AoeLootCommandScript::hasPlayerAoeLootEnabled(playerGuid) &&
-        !AoeLootCommandScript::getPlayerAoeLootEnabled(playerGuid))
+    if (!IsAoeLootOn(player))
     {
         handler->PSendModuleSysMessage(MODULE_STRING, AOE_LOOT_ALREADY_DISABLED);
         return true;
     }
 
-    AoeLootCommandScript::setPlayerAoeLootEnabled(playerGuid, false);
+    player->UpdatePlayerSetting(SETTING_SOURCE, SETTING_AOE_LOOT_OFF, 1);
     handler->PSendModuleSysMessage(MODULE_STRING, AOE_LOOT_DISABLED);
     return true;
+}
+
+bool AoeLootCommandScript::HandleAoeLootStatusCommand(ChatHandler* handler)
+{
+    Player* player = handler->GetSession()->GetPlayer();
+    if (!player)
+        return true;
+
+    if (!sConfigMgr->GetOption<bool>("AOELoot.Enable", true))
+        handler->PSendModuleSysMessage(MODULE_STRING, AOE_LOOT_NOT_AVAILABLE);
+    else
+        handler->PSendModuleSysMessage(MODULE_STRING,
+            IsAoeLootOn(player) ? AOE_LOOT_STATUS_ON : AOE_LOOT_STATUS_OFF);
+    return true;
+}
+
+static bool SetLootMail(ChatHandler* handler, bool on)
+{
+    Player* player = handler->GetSession()->GetPlayer();
+    if (!player)
+        return true;
+
+    if (!MailEnabled)
+    {
+        handler->PSendModuleSysMessage(MODULE_STRING, LOOT_MAIL_NOT_AVAILABLE);
+        return true;
+    }
+
+    player->UpdatePlayerSetting(SETTING_SOURCE, SETTING_LOOT_MAIL_ON, on ? 1 : 0);
+    handler->PSendModuleSysMessage(MODULE_STRING, on ? LOOT_MAIL_ON : LOOT_MAIL_OFF);
+    return true;
+}
+
+bool AoeLootCommandScript::HandleLootMailOnCommand(ChatHandler* handler)
+{
+    return SetLootMail(handler, true);
+}
+
+bool AoeLootCommandScript::HandleLootMailOffCommand(ChatHandler* handler)
+{
+    return SetLootMail(handler, false);
+}
+
+bool AoeLootCommandScript::HandleLootMailStatusCommand(ChatHandler* handler)
+{
+    Player* player = handler->GetSession()->GetPlayer();
+    if (!player)
+        return true;
+
+    return SetLootMail(handler, IsLootMailOn(player));
 }

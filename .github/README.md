@@ -150,6 +150,10 @@ Restart your worldserver to load the module:
 #### Commands
 - `.aoeloot on` - Enable AOE looting for your character
 - `.aoeloot off` - Disable AOE looting for your character
+- `.aoeloot status` - Show whether AOE looting is on for your character
+- `.lootmail on|off|status` - Mail yourself loot that doesn't fit in your bags, from any loot window (needs `AOELoot.MailEnable = 1`)
+
+Both choices are saved with the character when `EnablePlayerSettings = 1` in worldserver.conf.
 
 #### How to Use
 1. Kill multiple enemies in close proximity
@@ -171,7 +175,7 @@ The module can be controlled through configuration file settings (see Configurat
 | `AOELoot.Range` | Float | 55.0 | Maximum loot collection radius (5.0 - 100.0) |
 | `AOELoot.Group` | Boolean | 1 | Allow AOE loot in groups |
 | `AOELoot.Message` | Boolean | 1 | Show login message |
-| `AOELoot.MailEnable` | Boolean | 0 | Mail looted items that don't fit in the bags (unique items are never mailed) |
+| `AOELoot.MailEnable` | Boolean | 0 | Allow `.lootmail`: loot that doesn't fit in the bags is mailed, from any loot window (items with a carry limit never are) |
 
 ## Multi-language Support
 
